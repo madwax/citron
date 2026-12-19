@@ -13,6 +13,10 @@ At commit `595609a`, Citron achieved the following throughput (tokens/s) with 65
 
 [Benchmark details, near-full-window results, comparisons with llama.cpp and Strata, and reproduction commands](benchmark.md)
 
+
+## This fork - 7900GRE Support
+The main repo will work just about for the 7900 GRE cards however there are issues.  The GRE only has 16Gb of VRAM and fewer cores than the XT and XTX, so runs into the same timeout (VK_ERROR_DEVICE_LOST) problem that Coolbuster10 has with the 880M fork. 
+
 ## Build
 
 Install Ruby and its development headers, Rake, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, `glslc`, SPIR-V Tools, Git LFS, and `unzip`. The chat UI also requires the Ruby `webrick` gem. To run `rake test` with Minitest 6, first run `gem install minitest minitest-mock webrick`. Minitest 5 includes `minitest/mock`.
