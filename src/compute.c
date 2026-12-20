@@ -6,6 +6,7 @@
 
 #define MAX_TIMESTAMPS 8192
 #define EXTRA_COMMANDS 29  /* modes 2..30, including wide prompt tails */
+#define DEFAULT_CMD_QUEUE_LENGTH 0
 
 typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
 
@@ -42,6 +43,7 @@ struct Compute {
     float timestamp_ns;
     uint32_t timed_dispatches;
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+    uint32_t max_cmd_queue_length;
 };
 
 void citron_free(Compute *c) {
@@ -364,6 +366,9 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         if (c->profile_mode == 0) vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
     }
     vkCmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipelines[0]);
+
+    c->max_cmd_queue_length = DEFAULT_CMD_QUEUE_LENGTH;
+
     *out = c;
     return VK_SUCCESS;
 fail:
@@ -657,12 +662,15 @@ int citron_bind_shared_buffer(Compute *dst, uint32_t binding, Compute *src) {
 }
 
 void citron_link(Compute *dst, Compute *src, uint64_t input, uint64_t output, uint32_t bytes) {
+
+printf( "## citron_link() input:%u output:%u bytes:%u\n", input, output, bytes );
+
     memory_barrier(dst->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                    VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
     VkBuffer source = output >> 32 ? src->workspace : src->local_buffer;
     VkBuffer target = input >> 32 ? dst->workspace : dst->local_buffer;
-    uint32_t from=(uint32_t)output, to=(uint32_t)input;
+    uint32_t from=(uint32_t)output, to=(uint32_t)input; 
     if (source == target && from == to) {
         memory_barrier(dst->cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -730,6 +738,62 @@ void citron_local_copies(Compute *c, const VkBufferCopy *copies, uint32_t count)
 
 // Submit complete device-side schedules in order, with a single host wait for
 // the result. A speculative round can restore, checkpoint and verify here.
+#if 1
+
+static int cmds_submit_and_wait(Compute **groups, VkCommandBuffer *cmds, uint32_t size )
+{
+printf( "## cmds_submit_and_wait num cmds:%u\n", size);  
+
+  VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = size, .pCommandBuffers = cmds};
+  VkResult rc = vkQueueSubmit(groups[0]->queue, 1, &submit, VK_NULL_HANDLE);
+  return rc == VK_SUCCESS ? vkQueueWaitIdle(groups[0]->queue) : rc;
+}
+
+static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps, uint32_t nSteps) {
+  if (!count || !nSteps || nSteps > 3) return VK_ERROR_INITIALIZATION_FAILED;
+
+  uint32_t cmdbufsize = groups[0]->max_cmd_queue_length;
+  if (cmdbufsize == 0)
+  {
+    cmdbufsize = nSteps * count;
+  }
+
+  printf( "## run_sequence >> base:%u cmdbufsize:%u count:%u nsteps:%u\n", groups[0]->max_cmd_queue_length, cmdbufsize, count, nSteps);  
+
+  VkCommandBuffer cmds[cmdbufsize];
+  uint32_t numcmds = 0;
+  int rc = VK_SUCCESS;
+
+  for (uint32_t stepIndex=0; stepIndex<nSteps; ++stepIndex) {
+      const uint32_t length = steps[2*stepIndex], mode = steps[2*stepIndex+1];
+      if (!length || length > count || mode >= 2 + EXTRA_COMMANDS) return VK_ERROR_INITIALIZATION_FAILED;
+      for (uint32_t groupIndex=0; groupIndex<length; ++groupIndex) {
+          Compute *c = groups[groupIndex];
+          VkCommandBuffer cmd = mode >= 2 ? c->extra[mode-2] :
+                                mode == 1 ? c->prompt_cmd : (c->decode_cmd ? c->decode_cmd : c->cmd);
+          if (!cmd) return VK_ERROR_INITIALIZATION_FAILED;
+          cmds[numcmds++] = cmd;
+
+          if (numcmds == cmdbufsize) {
+            // submit the lot
+            rc = cmds_submit_and_wait(groups, cmds, numcmds);
+            if (rc != VK_SUCCESS) {
+              return rc;
+            }
+            numcmds = 0;
+          }
+      }
+  }
+
+  if (numcmds != 0) {
+    rc = cmds_submit_and_wait(groups, cmds, numcmds);
+  }
+
+  printf( "## run_sequence <<\n" ); 
+  return rc;
+}
+
+#else
 static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps, uint32_t n) {
     if (!count || !n || n > 3) return VK_ERROR_INITIALIZATION_FAILED;
     VkCommandBuffer cmds[n * count];
@@ -749,8 +813,10 @@ static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps,
     VkResult rc = vkQueueSubmit(groups[0]->queue, 1, &submit, VK_NULL_HANDLE);
     return rc == VK_SUCCESS ? vkQueueWaitIdle(groups[0]->queue) : rc;
 }
+#endif
 
 int citron_run_chain(Compute **groups, uint32_t count, int mode) {
+printf( "## citron_run_chain() count:%u mode:%d", count, mode);
     uint32_t step[] = {count,(uint32_t)mode};
     return run_sequence(groups,count,step,1);
 }
