@@ -2,6 +2,7 @@
 require 'optparse'
 
 require_relative '../lib/citron/sampling'
+require_relative '../lib/citron/qwen4'
 
 model = nil
 limit = nil
@@ -14,6 +15,7 @@ langfix = false
 looped = nil
 generation_options = {}
 request_defaults = {}
+is_gre = true
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: citron --model PATH [options] < PROMPT.txt\n       citron --listen [ENDPOINT] --model PATH [options]"
   opts.on('--listen [ENDPOINT]', 'Serve HTTP on PORT or HOST:PORT (default 127.0.0.1:8080)') do |endpoint|
@@ -92,6 +94,10 @@ abort '--max-output-tokens must be positive' if limit && !limit.positive?
 abort '--context-size must be positive' unless context_size.positive?
 
 begin
+  if is_gre
+    warn "You are running under GRE mode"
+    Citron::Qwen4.prefill_batch_set_max( 1024 )
+  end 
   if listen
     abort 'Stdin generation options cannot be used with --listen' unless generation_options.empty?
     abort 'draft file not found' if draft && !File.file?(draft)

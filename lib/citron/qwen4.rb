@@ -6,6 +6,16 @@ require_relative 'images'
 module Citron
   # Single-sequence Qwen4 trunk. Groups exchange four residual streams on device.
   class Qwen4 < Graph
+    @prefill_batch_max = 4096
+
+    def self.prefill_batch_set_max(value)
+      @prefill_batch_max = value
+    end
+
+    def self.prefill_batch_max
+      @prefill_batch_max
+    end
+
     # Compact projection IDs occupy the range starting at 32. A nil layout
     # reads GGUF blocks directly. :compact interleaves an equal-size tile.
     TILES = %w[IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS Q8_0 Q4_K IQ1_S IQ1_M Q3_K Q2_K Q5_K Q6_K].to_h do |type|
@@ -18,7 +28,7 @@ module Citron
     attr_reader :ple_input, :rope_input
 
     def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil, looped: nil)
-      return 32 if tokens < 4096
+      return 32 if tokens < @prefill_batch_max
       # Leave room for the two extra passes' KV and recurrent state at 256K.
       return 128 if looped
       if tokens >= 32_768 && model &&
@@ -27,13 +37,13 @@ module Citron
                                   'qwen4exp.expert_count','qwen4exp.expert_used_count') == [2048,512,256,8] &&
          model.tensors['blk.0.ffn_gate_exps.weight']&.type == 'IQ2_XXS' &&
          model.tensors['blk.0.ffn_down_exps.weight']&.type == 'IQ3_S'
-        return 4096
+        return @prefill_batch_max
       end
       if model && capacity && capacity <= 65_536 && tokens >= 32_768 &&
          model.metadata['general.file_type'] == 15 && model.metadata['general.name'] == 'Qwen4-35B-A3B' &&
          model.tensors['blk.0.ffn_gate_exps.weight']&.type == 'IQ4_XS' &&
          model.tensors['blk.0.ffn_down_exps.weight']&.type == 'Q5_K'
-        return 4096
+        return @prefill_batch_max
       end
       verifier ? 512 : 768
     end
