@@ -9,8 +9,9 @@ layout(constant_id=1) const uint second_format=0;
 layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,ids,first_stride,second_stride,slot_input,used,order; } p;
 #ifdef DFLASH_TARGET_HEAD
 layout(binding=7,std430) readonly buffer TargetHead { uint head_words[]; };
-#define WEIGHT_DATA head_words
+#define WEIGHT_DATA(x) head_words[x]
 #endif
+#include "expert_pool.glsl"
 #include "tile_dot.glsl"
 
 #ifndef TOKEN_TILE
@@ -25,6 +26,9 @@ void main() {
     uint row=(128/width)*(group/gl_NumWorkGroups.y)+gl_LocalInvocationID.x/width;
 
     bool expert=(first_format&256u)!=0;
+    // Cache graphs flag expert formats with bit 4096; those routed reads go
+    // to the pool. Everything else stays in the arena.
+    weight_source=(expert && (first_format & 4096u)!=0) ? 1 : 0;
     uint slot=expert ? gl_WorkGroupID.z : 0;
     uint job=token*p.used+slot;
 #ifdef EXPERT_TILE

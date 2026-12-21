@@ -52,6 +52,7 @@ module Citron
       limit = [limit || capacity, available].min
       batch = prefill_batch || Qwen4.prefill_batch(ids.size, model: model, capacity: capacity, verifier: !!draft, looped: looped)
       looped = Weights.loop_adapter(looped) if looped
+      ExpertCache.gpu_index = gpu_index
       if draft
         speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, width: width, confidence: confidence, adaptive: adaptive, &emit)
       else
@@ -114,6 +115,7 @@ module Citron
             end
             Qwen4Embedding.write_rope(active[0...-1],rope.append(ids.slice(pos,width)))
             Compute.check(Compute.run_chain(chain,active.size-1,mode))
+            active.each { |g,ctx,arena| g.sync_experts(ctx,arena) }
             collect_gpu_times(active[0...-1], :prompt_times, full_times) if full_times && mode == 1
             pos += width
           end
@@ -141,6 +143,7 @@ module Citron
             history = graphs.last.write_penalty_history(active.last.last, history, [id])
           end
           Compute.check(Compute.run_chain(chain, pos < ids.size ? active.size-1 : active.size, 0))
+          active.each { |g,ctx,arena| g.sync_experts(ctx,arena) }
           prompt_eval_seconds = clock-prompt_start if pos == ids.size
           if pos < ids.size
             id = ids[pos]

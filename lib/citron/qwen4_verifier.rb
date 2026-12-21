@@ -114,7 +114,7 @@ module Citron
     end
 
     def extra_transfer_ranges
-      ranges = []
+      ranges = super
       ranges << [@tap,@emb*@batch] if @tap && !@device_features
       ranges << [@raw_logits,@vocab_size] if @raw_logits
       ranges
@@ -192,6 +192,7 @@ module Citron
         end
         Compute.check(Compute.begin_extra(ctx, mode-2))
         record_prompt_rows(ctx,previous,width,dispatches)
+        record_extra_ids(ctx)
         record_aux_outputs(ctx,width)
         Compute.output(ctx,@output*4,width*@output_size*4) if readback
         Compute.check(Compute.finish(ctx))
@@ -232,6 +233,7 @@ module Citron
     attr_reader :position, :device
 
     def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, &work)
+      ExpertCache.gpu_index = gpu_index
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
@@ -447,6 +449,7 @@ module Citron
         graph.write_langfix_phase(arena,phase,plain)
       end
       run(mode,head,checkpoint:checkpoint)
+      @active.each { |g,ctx,arena| g.sync_experts(ctx,arena) }
       @pending_prompt_features = mode == 1 && @batch > Qwen4VerifierGraph::TAIL_WIDTH
       @tokens&.concat(ids) unless @pending
       @position += ids.size

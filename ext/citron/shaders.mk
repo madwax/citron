@@ -39,10 +39,10 @@ build/%_prompt.spv: shaders/%.comp shaders/token_dispatch.glsl | build
 
 all: build/tile_prompt.spv build/qwen4_verify2.spv build/qwen4_verify4.spv build/qwen4_verify_partial.spv
 
-build/qwen4_verify_partial.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+build/qwen4_verify_partial.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl shaders/expert_pool.glsl | build
 	glslc --target-env=vulkan1.3 -DTOKEN_TILE=8 -DPARTIAL_WINDOW -O $< -o $@
 
-build/qwen4_verify2.spv build/qwen4_verify4.spv: build/qwen4_verify%.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+build/qwen4_verify2.spv build/qwen4_verify4.spv: build/qwen4_verify%.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl shaders/expert_pool.glsl | build
 	glslc --target-env=vulkan1.3 -DTOKEN_TILE=$* -O $< -o $@
 
 build/tile_prompt.spv: shaders/tile_matvec.comp | build
@@ -80,7 +80,7 @@ build/qwen4_expert_prompt.spv: shaders/tile_matvec.comp | build
 
 all: build/dflash2.spv build/dflash2_features.spv build/dflash2_top16.spv $(foreach n,2 4 8,build/dflash2_head$(n).spv)
 
-build/dflash2_head%.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+build/dflash2_head%.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl shaders/expert_pool.glsl | build
 	glslc --target-env=vulkan1.3 -DDFLASH_TARGET_HEAD -DTOKEN_TILE=$* -O $< -o $@
 
 build/dflash2_features.spv build/dflash2_top16.spv: build/%.spv: shaders/%.comp | build
@@ -91,7 +91,7 @@ build/dflash2.spv: shaders/dflash2.comp | build
 
 all: build/qwen4_expert_tile4.spv build/qwen4_expert_tile16.spv
 
-build/qwen4_expert_tile%.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+build/qwen4_expert_tile%.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl shaders/expert_pool.glsl | build
 	glslc --target-env=vulkan1.3 -O -DEXPERT_TILE -DTOKEN_TILE=$* $< -o $@
 
 all: build/qwen4_mix_q8.spv build/qwen4_norm_decode.spv build/qwen4_norm_scalar.spv build/qwen4_delta_scalar.spv
@@ -109,15 +109,15 @@ VERIFY_FFN = qwen4_ffn_verify_input qwen4_ffn_plan qwen4_ffn_reuse_gate qwen4_ff
 all: $(addprefix build/,$(addsuffix .spv,$(VERIFY_FFN)))
 all: build/qwen4_ffn_input.spv build/qwen4_ffn_gate.spv build/qwen4_ffn_down.spv
 
-build/qwen4_ffn_gate.spv: shaders/qwen4_gate_row.glsl shaders/qwen4_gate_select.glsl
+build/qwen4_ffn_gate.spv: shaders/qwen4_gate_row.glsl shaders/qwen4_gate_select.glsl shaders/expert_pool.glsl
 build/qwen4_ffn_plan.spv: shaders/qwen4_gate_select.glsl
-build/qwen4_ffn_verify_down.spv: shaders/qwen4_ffn_down.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+build/qwen4_ffn_verify_down.spv: shaders/qwen4_ffn_down.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl shaders/expert_pool.glsl | build
 	glslc --target-env=vulkan1.3 -O -DVERIFY_POSITIONS $< -o $@
 
-build/qwen4_ffn_%.spv: shaders/qwen4_ffn_%.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl shaders/wave_sum64.glsl | build
+build/qwen4_ffn_%.spv: shaders/qwen4_ffn_%.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl shaders/expert_pool.glsl shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
-build/tile_matvec.spv build/tile_prompt.spv build/qwen4_expert_prompt.spv: shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl
+build/tile_matvec.spv build/tile_prompt.spv build/qwen4_expert_prompt.spv: shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl shaders/expert_pool.glsl
 build/decode_qwen4.spv build/decode_qwen4_prompt.spv: shaders/wave_sum64.glsl
 
 all: build/qwen4_delta_prompt.spv build/qwen4_router_prompt.spv build/qwen4_router8_prompt.spv build/qwen4_norm_prepare.spv
@@ -163,7 +163,7 @@ build/qwen4_scores_short.spv: shaders/qwen4_scores_prompt.comp shaders/private_w
 	glslc --target-env=vulkan1.3 -DQUERY_ROWS=8 -O $< -o $@
 build/qwen4_recurrent_pack.spv: shaders/wave_sum64.glsl shaders/private_words.glsl
 build/qwen4_combine_norm.spv: shaders/wave_sum64.glsl
-build/qwen4_routed_wmma.spv: shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl
+build/qwen4_routed_wmma.spv: shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl shaders/expert_pool.glsl
 
 all: build/qwen4_cutoff_prompt.spv
 
@@ -185,7 +185,7 @@ build/qwen4_pool_prompt.spv: shaders/qwen4_pool_prompt.comp shaders/qwen4_pool.g
 
 all: build/qwen4_routed16_prompt.spv
 
-build/qwen4_routed16_prompt.spv: shaders/qwen4_routed_prompt.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+build/qwen4_routed16_prompt.spv: shaders/qwen4_routed_prompt.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl shaders/expert_pool.glsl | build
 	glslc --target-env=vulkan1.3 -O -DTOKEN_TILE=16 $< -o $@
 
 all: build/qwen4_projection32_prompt.spv
@@ -195,7 +195,7 @@ build/qwen4_projection32_prompt.spv: shaders/qwen4_projection_prompt.comp shader
 
 all: build/qwen4_segment_prompt.spv
 
-build/qwen4_segment_prompt.spv: shaders/qwen4_segment_prompt.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+build/qwen4_segment_prompt.spv: shaders/qwen4_segment_prompt.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl shaders/expert_pool.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
 QWEN4_PANELS = build/qwen4_panel1_prompt.spv build/qwen4_panel2_prompt.spv build/qwen4_panel4_prompt.spv

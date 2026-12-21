@@ -1,5 +1,6 @@
 require_relative 'compute'
 require_relative 'weights'
+require_relative 'expert_cache'
 require_relative 'graph_prefill'
 
 module Citron
@@ -26,6 +27,13 @@ module Citron
       @prompt_kernels = {}
       @quantized = {}
       @weights = @owner&.weights || {}
+      # Expert residency: the cache decision is model-wide; the per-layer
+      # slot/map/id regions are shared with owner graphs so looped children
+      # address the same device arena words.
+      @expert_cache = ExpertCache.enabled?(@model, capacity)
+      @expert_regions = @owner&.expert_regions || {}
+      @expert_pool_start = nil
+      @expert_manager = nil
       @dispatches = []
       @placement_schedules = []
       @zero = []
@@ -53,12 +61,23 @@ module Citron
 
     def resident_weight_bytes
       return 0 if @owner
-      @weights.each_value.sum do |_,t,expand|
-        weight_row_bytes(t,expand) * t.dims.drop(1).reduce(1, :*)
+      total = @weights.sum do |key,(offset,t,expand)|
+        if expert_slot?(key)
+          # Only SLOTS expert slices stay resident; the rest lives in the pool.
+          Weights.row_size(t) * t.dims[1] / 4 * ExpertCache::SLOTS * 4
+        else
+          weight_row_bytes(t,expand) * t.dims.drop(1).reduce(1, :*)
+        end
       end
+      total + @expert_regions.size * (256 + 64) * 4
     end
 
     attr_reader :zero
+    attr_reader :expert_regions
+
+    def expert_slot?(key)
+      @expert_cache && key.match?(ExpertCache::EXPERT_KEYS)
+    end
 
     def kv_bytes(tokens)
       @kv_layout.sum { |_,stride,ratio| (tokens/ratio)*stride*4 }
@@ -88,7 +107,7 @@ module Citron
 
     def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil)
       paths = [decode_shader, attention_shader, 'prepare'].map { |k| shader_path(k) }
-      Compute.open(arena_bytes, paths.shift, parent: previous&.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0, lifetime: lifetime) do |ctx, arena|
+      Compute.open(arena_bytes, paths.shift, parent: previous&.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0, lifetime: lifetime, pool: expert_pool_arg) do |ctx, arena|
         @ctx = ctx
         name = Compute.device_name(ctx).to_s
         masks = workspace_masks if workspace_bytes
@@ -122,9 +141,11 @@ module Citron
         upload_extra_parameters(arena)
         unless @owner
           File.open(@model.path, 'rb') do |io|
-            @weights.each_value do |offset, t, expand|
+            @weights.each do |key, (offset, t, expand)|
+              next if expert_slot?(key)
               Weights.load(io, t, arena + offset * 4, expand, tile_words: weight_layout(t))
             end
+            load_expert_pool(ctx, io) if @expert_cache && @expert_regions.any?
           end
         end
         arena[@table_offset*4, @tables.bytesize] = @tables
@@ -147,12 +168,14 @@ module Citron
         end
         record_input_transform(ctx,1)
         record_scalar_grids(ctx)
+        record_extra_ids(ctx) if resident
         record_aux_outputs(ctx,1) if resident
         Compute.output(ctx, @output * 4, @output_size * 4) if resident && readback
         Compute.check(Compute.finish(ctx))
         if @batch > 1
           Compute.check(Compute.begin_prompt(ctx))
           record_prompt_rows(ctx,previous,@batch,@prompt_dispatches)
+          record_extra_ids(ctx) if resident
           record_aux_outputs(ctx,@batch) if resident
           Compute.check(Compute.finish(ctx))
         end
@@ -160,6 +183,7 @@ module Citron
           Compute.check(Compute.begin_prompt(ctx))
           Compute.link(ctx, previous.first, @input * 4, (previous.last + last_prompt_lane * @emb) * 4, input_width * 4)
           record_scalar_grids(ctx)
+          record_extra_ids(ctx) if resident
           Compute.output(ctx, @output * 4, @output_size * 4)
           Compute.check(Compute.finish(ctx))
         end
@@ -167,6 +191,14 @@ module Citron
         Compute.record_state_transfers(ctx, @zero) if lifetime
         yield ctx, arena, name
       end
+    end
+
+    # Keep the per-layer expert residency map in sync with the ids the last
+    # schedule wrote. No-op unless the cache is enabled for this graph.
+    def sync_experts(ctx, arena)
+      return unless @expert_cache && @expert_regions.any?
+      @expert_manager ||= ExpertCache::Manager.new(self)
+      @expert_manager.sync(ctx, arena)
     end
 
     def gpu_times(ctx)
@@ -258,6 +290,27 @@ module Citron
     def weight_layout(tensor) = tile_formats[tensor.type]&.last
     def projection_format(tensor) = tile_formats.fetch(tensor.type, [1]).first
     def extra_transfer_ranges = []
+    def record_extra_ids(ctx)
+      return unless @expert_cache
+      @expert_regions.each_value { |r| Compute.output(ctx, r[:ids] * 4, 256) }
+    end
+    def load_expert_pool(ctx, io)
+      pool = Compute.pool(ctx)
+      @expert_regions.each_value do |r|
+        %w[gate up down].each do |name|
+          t = @model.tensors.fetch("blk.#{r[:layer]}.ffn_#{name}_exps.weight")
+          Weights.load(io, t, pool + r[:"#{name}_pool"] * 4, false, tile_words: :compact)
+        end
+      end
+    end
+    def expert_pool_arg
+      return nil unless @expert_cache && @expert_regions.any?
+      layout = ExpertCache.layout(@model)
+      regions = @expert_regions.values
+      first = regions.min_by { |r| r[:pool_gate] }[:pool_gate]
+      last = regions.max_by { |r| r[:pool_end] }[:pool_end]
+      [layout[:total], first * 4, (last - first) * 4]
+    end
     def attention_shader = 'attention_tile'
     def attention_selection(_x) = [0, @position, @capacity]
     # The words a rotary op reads its position from: the slot, unless a model
@@ -306,7 +359,14 @@ module Citron
           raise "unaligned tile matrix #{name}" unless cols % 256 == 0 && rows % 4 == 0
         end
         bytes = weight_row_bytes(t, expand) * t.dims.drop(1).reduce(1, :*)
-        [reserve((bytes + 3) / 4), t, expand]
+        words = if @expert_cache && expert_slot?(key)
+                  # The arena keeps SLOTS expert slices; the remaining slices
+                  # live in the host-visible expert pool.
+                  Weights.row_size(t) * t.dims[1] / 4 * ExpertCache::SLOTS
+                else
+                  (bytes + 3) / 4
+                end
+        [reserve(words), t, expand]
       end
     end
 

@@ -10,6 +10,7 @@ layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint first_format=304;
 layout(constant_id=1) const uint second_format=48;
 layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,ids,first_stride,second_stride,slot_input,used,order; } p;
+#include "expert_pool.glsl"
 #include "tile_dot.glsl"
 
 vec2 reduce_pair(vec2 v,uint width) {
@@ -20,6 +21,7 @@ vec2 reduce_pair(vec2 v,uint width) {
 // The down projection has one 32-weight block per lane. Gate and up
 // have two. Keep them in registers for the entire run of this expert.
 void main() {
+    weight_source=(first_format & 4096u)!=0 ? 1 : 0;
     uint descriptor=w[p.order+gl_WorkGroupID.y];
     uint count=descriptor>>24;
     if(count==0) return;

@@ -29,6 +29,7 @@ static const rb_data_type_t context_type = {
 };
 static VALUE context_class;
 static ID mapping_id;
+static ID pool_id;
 
 static Context **handle(VALUE value) {
     Context **ptr;
@@ -46,12 +47,20 @@ static Context *context(VALUE value) {
 static Compute *gpu(VALUE value) { return context(value)->gpu; }
 
 static VALUE create(int argc, VALUE *argv, VALUE self) {
-    VALUE bytes, shader, parent, profile, table, shared, workspace, gpu_index;
-    rb_scan_args(argc, argv, "71", &bytes, &shader, &parent, &profile, &table, &shared, &workspace, &gpu_index);
+    VALUE bytes, shader, parent, profile, table, shared, workspace, gpu_index, pool;
+    rb_scan_args(argc, argv, "72", &bytes, &shader, &parent, &profile, &table, &shared, &workspace, &gpu_index, &pool);
     int index = NIL_P(gpu_index) ? -1 : NUM2INT(gpu_index);
     if (!NIL_P(gpu_index) && index < 0) rb_raise(rb_eArgError, "GPU index must be nonnegative");
     Context *ancestor = NIL_P(parent) ? NULL : context(parent);
     Check_Type(shader, T_STRING);
+    uint64_t pool_bytes = 0, pool_offset = 0, pool_range = 0;
+    if (!NIL_P(pool)) {
+        Check_Type(pool, T_ARRAY);
+        if (RARRAY_LEN(pool) != 3) rb_raise(rb_eArgError, "pool must be [total, offset, range]");
+        pool_bytes = NUM2ULL(rb_ary_entry(pool, 0));
+        pool_offset = NUM2ULL(rb_ary_entry(pool, 1));
+        pool_range = NUM2ULL(rb_ary_entry(pool, 2));
+    }
     Context **slot;
     VALUE result = TypedData_Make_Struct(context_class, Context *, &context_type, slot);
     Context *ctx = *slot = ZALLOC(Context);
@@ -59,7 +68,7 @@ static VALUE create(int argc, VALUE *argv, VALUE self) {
     char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
     int status = citron_create(&ctx->gpu, NUM2UINT(bytes), (const void *)RSTRING_PTR(shader),
                            RSTRING_LEN(shader), ancestor ? ancestor->gpu : NULL, index, device_error, NUM2INT(profile),
-                           NUM2UINT(table), NUM2UINT(shared), NUM2UINT(workspace));
+                           NUM2UINT(table), NUM2UINT(shared), NUM2UINT(workspace), pool_bytes, pool_offset, pool_range);
     if (*device_error) rb_raise(rb_eArgError, "%s", device_error);
     if (status) rb_raise(rb_eRuntimeError, "Vulkan returned %d", status);
     ctx->parent = ancestor;
@@ -79,6 +88,11 @@ static VALUE close_context(VALUE self, VALUE ctx) {
     Context **ptr = handle(ctx);
     if (*ptr) context(ctx);
     invalidate_mapping(ctx);
+    VALUE cached = rb_ivar_get(ctx, pool_id);
+    if (!NIL_P(cached)) {
+        citron_buffer_close(cached);
+        rb_ivar_set(ctx, pool_id, Qnil);
+    }
     release_context(*ptr);
     *ptr = NULL;
     return Qnil;
@@ -90,6 +104,19 @@ static VALUE mapped(VALUE self, VALUE ctx) {
     if (NIL_P(result)) {
         result = citron_buffer(citron_mapped(c), citron_mapped_bytes(c), ctx, 0);
         rb_ivar_set(ctx, mapping_id, result);
+    }
+    return result;
+}
+
+// The expert pool is host-visible memory shared by a root context and its
+// children. Ruby writes evicted-in slices through this buffer directly.
+static VALUE pool(VALUE self, VALUE ctx) {
+    Compute *c = gpu(ctx);
+    if (!citron_pool_bytes(c)) return Qnil;
+    VALUE result = rb_ivar_get(ctx, pool_id);
+    if (NIL_P(result)) {
+        result = citron_buffer(citron_pool(c), citron_pool_bytes(c), ctx, 0);
+        rb_ivar_set(ctx, pool_id, result);
     }
     return result;
 }
@@ -202,6 +229,34 @@ static VALUE r_inputs(VALUE self, VALUE ctx, VALUE ranges) {
     }
     citron_inputs(gpu(ctx), offsets, bytes, (unsigned)n);
     return Qnil;
+}
+
+// Compute.upload_ranges(ctx, [[offset, bytes], ...]): queue host-rewritten
+// arena ranges for the device copy at the head of the next submission.
+static VALUE r_upload_ranges(VALUE self, VALUE ctx, VALUE ranges) {
+    Check_Type(ranges, T_ARRAY);
+    long n = RARRAY_LEN(ranges);
+    uint64_t *offsets = ALLOC_N(uint64_t, n ? n : 1);
+    uint32_t *bytes = ALLOC_N(uint32_t, n ? n : 1);
+    for (long i = 0; i < n; ++i) {
+        VALUE r = rb_ary_entry(ranges, i);
+        Check_Type(r, T_ARRAY);
+        offsets[i] = NUM2ULL(rb_ary_entry(r, 0));
+        bytes[i] = NUM2UINT(rb_ary_entry(r, 1));
+    }
+    citron_upload_ranges(gpu(ctx), offsets, bytes, (unsigned)n);
+    xfree(offsets);
+    xfree(bytes);
+    return Qnil;
+}
+
+static VALUE r_device_vram(int argc, VALUE *argv, VALUE self) {
+    VALUE index;
+    rb_scan_args(argc, argv, "01", &index);
+    char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
+    uint64_t bytes = citron_device_vram(NIL_P(index) ? -1 : NUM2INT(index), error);
+    if (!bytes && error[0]) rb_raise(rb_eArgError, "%s", error);
+    return ULL2NUM(bytes);
 }
 
 static VALUE r_output(VALUE self, VALUE ctx, VALUE offset, VALUE bytes) {
@@ -328,9 +383,13 @@ void citron_init_compute(VALUE citron) {
     context_class = rb_define_class_under(mod, "Context", rb_cObject);
     rb_undef_alloc_func(context_class);
     mapping_id = rb_intern("@mapped_buffer");
+    pool_id = rb_intern("@pool_buffer");
     rb_define_singleton_method(mod, "create", create, -1);
     rb_define_singleton_method(mod, "free", close_context, 1);
     rb_define_singleton_method(mod, "mapped", mapped, 1);
+    rb_define_singleton_method(mod, "pool", pool, 1);
+    rb_define_singleton_method(mod, "device_vram", r_device_vram, -1);
+    rb_define_singleton_method(mod, "upload_ranges", r_upload_ranges, 2);
     rb_define_singleton_method(mod, "compact_staging", compact, 3);
     rb_define_singleton_method(mod, "transfer_address", transfer, 3);
     rb_define_singleton_method(mod, "run_chain", run_chain, 3);

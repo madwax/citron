@@ -7,8 +7,9 @@ layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint routed_format=4;
 layout(constant_id=1) const uint shared_format=5;
 layout(push_constant) uniform Params {
-    uint mid,ids,routing,shared_logit,down,down_stride,shared_down,cols,tables,residual,inject,dest,emb,inject_stride,first_slot,slot_count;
+    uint mid,ids,routing,shared_logit,down,down_stride,shared_down,cols,tables,residual,inject,dest,emb,inject_stride,map_base,pool_down;
 } p;
+#include "expert_pool.glsl"
 #include "tile_dot.glsl"
 // A wave reads two contiguous rows of one expert's compact weights. Each
 // 16-lane row accumulates all router slots in order, then the shared branch.
@@ -37,10 +38,19 @@ void main() {
     [[unroll]]
 #endif
     for(uint slot=first;slot<limit;slot++) {
+        uint weight;
 #ifdef EXPERT_GROUP
-        uint weight=p.down+w[p.ids+8*t+slot]*p.down_stride;
+        weight=p.down+w[p.ids+8*t+slot]*p.down_stride;
+        weight_source=0;
 #else
-        uint weight=offsets[slot];
+        // Cache mode (map_base holds the indirection map): each slot is
+        // resolved independently, so hit and miss may mix within a wave.
+        uint id=w[p.ids+8*t+slot];
+        if(p.map_base!=0) {
+            uint sl=w[p.map_base+id];
+            if(sl!=0xffffffff) { weight=p.down+sl*p.down_stride; weight_source=0; }
+            else { weight=p.pool_down+id*p.down_stride; weight_source=1; }
+        } else { weight=offsets[slot]; weight_source=0; }
 #endif
         uint q=p.mid+((9*t+slot)*16+block)*10;
         float v=block_dot(weight,routed_format,row,block*32,index%32,index/32,q,uintBitsToFloat(w[q]));
@@ -53,6 +63,7 @@ void main() {
     }
 #endif
     uint q=p.mid+((9*t+8)*16+block)*10;
+    weight_source=0;
     float v=block_dot(p.shared_down,shared_format,row,block*32,index%32,index/32,q,uintBitsToFloat(w[q]));
     v=subgroupClusteredAdd(v,16);
     if(block<4) {

@@ -1,6 +1,6 @@
 #ifndef WEIGHT_DATA
 #include "private_words.glsl"
-#define WEIGHT_DATA private_words
+#define WEIGHT_DATA(x) private_words[x]
 #endif
 // GGUF block offsets are relative to the tensor (or selected expert).
 // Blocks are 16-bit aligned even when their size is not a multiple of four.
@@ -8,12 +8,12 @@ const uint G_Q8=8, G_Q2=10, G_Q3=11, G_Q4=12, G_Q5=13, G_Q6=14;
 const uint G_IQ2XXS=16, G_IQ2XS=17, G_IQ3XXS=18, G_IQ1S=19;
 const uint G_IQ3S=21, G_IQ2S=22, G_IQ4XS=23, G_IQ1M=29;
 
-uint gg_byte(uint base,uint off) { return (WEIGHT_DATA[base+off/4]>>(8*(off%4)))&255; }
-uint gg_half(uint base,uint off) { return (WEIGHT_DATA[base+off/4]>>(8*(off%4)))&65535; }
+uint gg_byte(uint base,uint off) { return (WEIGHT_DATA(base+off/4)>>(8*(off%4)))&255; }
+uint gg_half(uint base,uint off) { return (WEIGHT_DATA(base+off/4)>>(8*(off%4)))&65535; }
 uint gg_word(uint base,uint off) {
-    uint a=WEIGHT_DATA[base+off/4];
+    uint a=WEIGHT_DATA(base+off/4);
     if((off&2)==0) return a;
-    return (a>>16)|(WEIGHT_DATA[base+off/4+1]<<16);
+    return (a>>16)|(WEIGHT_DATA(base+off/4+1)<<16);
 }
 // Adjacent lanes read consecutive words from a quant plane. One scale d
 // serves eight lanes. Narrow metadata retains its checkpoint bit width.
@@ -29,7 +29,7 @@ void load_grid(uint weight,uint fmt,uint idx,out QuantBlock block) {
     bool three=fmt==G_IQ3S || fmt==G_IQ3XXS;
     uint tile=weight+(idx/32)*size,lane=idx%32;
     uint meta=tile+(three ? 96 : 64);
-    uint lo=WEIGHT_DATA[tile+lane], signs=WEIGHT_DATA[tile+32+lane],hi=three ? WEIGHT_DATA[tile+64+lane] : 0;
+    uint lo=WEIGHT_DATA(tile+lane), signs=WEIGHT_DATA(tile+32+lane),hi=three ? WEIGHT_DATA(tile+64+lane) : 0;
     uint header=gg_half(meta,2*(lane/8)),grid;
     if(fmt==G_IQ3S || fmt==G_IQ2S) {
         uint sc=three ? (gg_byte(meta,40+lane/2)>>(4*(lane%2)))&15 : gg_byte(meta,40+lane);
@@ -117,7 +117,7 @@ void load_quant_block(uint base,uint fmt,uint idx,out QuantBlock block) {
     if(fmt>=G_IQ2XXS && fmt!=G_IQ4XS) { load_grid(base,fmt,idx,block); return; }
     if(fmt==G_Q8) {
         uint b=base+(idx/32)*272,lane=idx%32;
-        [[unroll]] for(uint j=0;j<8;j++) block.codes[j]=WEIGHT_DATA[b+lane+32*j];
+        [[unroll]] for(uint j=0;j<8;j++) block.codes[j]=WEIGHT_DATA(b+lane+32*j);
         block.d=unpackHalf2x16(gg_half(b+256,2*lane)).x;
         return;
     }
@@ -126,11 +126,11 @@ void load_quant_block(uint base,uint fmt,uint idx,out QuantBlock block) {
         uint b=base+(idx/32)*136,lane=idx%32,meta=b+128+2*(lane/8);
         uint sc=((gg_byte(meta,4+g/2)>>(4*(g%2)))&15)|(((gg_half(meta,2)>>(2*g))&3)<<4);
         [[unroll]] for(uint j=0;j<4;j++) {
-            uint v=WEIGHT_DATA[b+32*j+lane];
+            uint v=WEIGHT_DATA(b+32*j+lane);
             block.codes[j]=iq4_levels(v);
             block.codes[j+4]=iq4_levels(v>>4);
         }
-        block.d=unpackHalf2x16(WEIGHT_DATA[meta]).x*float(int(sc)-32);
+        block.d=unpackHalf2x16(WEIGHT_DATA(meta)).x*float(int(sc)-32);
         return;
     }
     if(fmt==G_Q4 || fmt==G_Q5) {
@@ -144,10 +144,10 @@ void load_quant_block(uint base,uint fmt,uint idx,out QuantBlock block) {
             m=(extra>>4)|((s>>6)<<4);
             s=(extra&15)|((gg_byte(meta,g)>>6)<<4);
         }
-        block.factors=half_round(unpackHalf2x16(WEIGHT_DATA[meta])*vec2(s,-int(m)));
+        block.factors=half_round(unpackHalf2x16(WEIGHT_DATA(meta))*vec2(s,-int(m)));
         [[unroll]] for(uint j=0;j<8;j++) {
-            uint v=(WEIGHT_DATA[b+32*(j/2)+lane]>>(4*(j%2)))&0x0f0f0f0fu;
-            if(five) v|=((WEIGHT_DATA[b+128+lane]>>j)&0x01010101u)<<4;
+            uint v=(WEIGHT_DATA(b+32*(j/2)+lane)>>(4*(j%2)))&0x0f0f0f0fu;
+            if(five) v|=((WEIGHT_DATA(b+128+lane)>>j)&0x01010101u)<<4;
             block.codes[j]=v;
         }
         return;
@@ -171,8 +171,8 @@ void load_quant_block(uint base,uint fmt,uint idx,out QuantBlock block) {
         [[unroll]] for(uint j=0;j<4;j++) {
             uint pos=16*h+4*j,v;
             if(fmt==G_Q6) {
-                uint lo=(WEIGHT_DATA[tile+32*(2*h+j/2)+lane]>>(4*(j%2)))&0x0f0f0f0fu;
-                uint hi=(WEIGHT_DATA[tile+128+32*h+lane]>>(2*j))&0x03030303u;
+                uint lo=(WEIGHT_DATA(tile+32*(2*h+j/2)+lane)>>(4*(j%2)))&0x0f0f0f0fu;
+                uint hi=(WEIGHT_DATA(tile+128+32*h+lane)>>(2*j))&0x03030303u;
                 v=(((lo|(hi<<4))|0x80808080u)-0x20202020u)^0x80808080u;
             } else {
                 v=(gg_word(base,b+(fmt==G_Q3 ? 32 : 16)+32*(g/4)+pos)>>(2*(g%4)))&0x03030303u;

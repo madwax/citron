@@ -8,8 +8,9 @@ layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint routed_format=50;
 layout(constant_id=1) const uint shared_format=40;
 layout(push_constant) uniform Params {
-    uint quantized,mid,ids,gate,up,gate_stride,up_stride,shared_gate,shared_up,cols,tables,logits;
+    uint quantized,mid,ids,gate,up,gate_stride,up_stride,shared_gate,shared_up,cols,tables,logits,routing,map_base,pool_gate,pool_up;
 } p;
+#include "expert_pool.glsl"
 #include "tile_dot.glsl"
 shared float activation[8*32];
 void project(uint fmt,uint gate,uint up,uint row,uint local_row,uint lane,uint mask) {
@@ -36,12 +37,23 @@ void main() {
     uint mask=w[p.logits+257*owner+slot];
     if(mask==0) return;
     uint thread=gl_LocalInvocationIndex, lane=thread%32;
+    // Cache mode (map_base holds the indirection map): resolve the slot's
+    // expert once — a hit reads the resident arena slot, a miss the pool.
+    uint g=0,u=0;
+    if(slot==8) {
+        weight_source=0;
+    } else {
+        uint id=w[p.ids+8*owner+slot];
+        g=p.gate+id*p.gate_stride; u=p.up+id*p.up_stride; weight_source=0;
+        if(p.map_base!=0) {
+            uint sl=w[p.map_base+id];
+            if(sl!=0xffffffff) { g=p.gate+sl*p.gate_stride; u=p.up+sl*p.up_stride; weight_source=0; }
+            else { g=p.pool_gate+id*p.gate_stride; u=p.pool_up+id*p.up_stride; weight_source=1; }
+        }
+    }
     for(uint j=thread/32;j<32;j+=16) {
         if(slot==8) project(shared_format-32,p.shared_gate,p.shared_up,32*chunk+j,j,lane,mask);
-        else {
-            uint id=w[p.ids+8*owner+slot];
-            project(routed_format-32,p.gate+id*p.gate_stride,p.up+id*p.up_stride,32*chunk+j,j,lane,mask);
-        }
+        else project(routed_format-32,g,u,32*chunk+j,j,lane,mask);
     }
     barrier();
     uint t=thread/32, digit=(mask>>(4*(t%8)))&15;

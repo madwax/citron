@@ -7,6 +7,7 @@ layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint first_format=304;
 layout(constant_id=1) const uint second_format=48;
 layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,ids,first_stride,second_stride,slot_input,used,order; } p;
+#include "expert_pool.glsl"
 #include "tile_dot.glsl"
 vec2 reduce_pair(vec2 x,uint width) {
     if(width==8) return subgroupClusteredAdd(x,8);
@@ -18,6 +19,7 @@ vec2 reduce_pair(vec2 x,uint width) {
 #endif
 // Share one tile of routed inputs across a pair of output rows.
 void main() {
+    weight_source=(first_format & 4096u)!=0 ? 1 : 0;
     uint fmt=(first_format&255u)-32, otherfmt=second_format-32;
     uint width=(first_format&1024u)!=0 ? 8 : (first_format&512u)!=0 ? 16 : 32;
     uint step=128/width, lane=gl_LocalInvocationIndex%width, blocks=p.cols/32;

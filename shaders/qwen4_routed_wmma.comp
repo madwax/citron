@@ -13,6 +13,7 @@ layout(binding=0,std430) buffer Arena {uint w[];};
 layout(constant_id=0) const uint first_format=44;
 layout(constant_id=1) const uint second_format=44;
 layout(push_constant) uniform Params {uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,ids,first_stride,second_stride,slot_input,used,order;} p;
+#include "expert_pool.glsl"
 #include "tile_dot.glsl"
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
 shared uint activations[64*36], gate[64*36], up[64*36];
@@ -32,6 +33,7 @@ uvec2 weight_pair(QuantBlock block,uint fmt,uint j) {
 }
 
 void main() {
+    weight_source=(first_format & 4096u)!=0 ? 1 : 0;
     uint desc=w[p.order+gl_WorkGroupID.y],n=desc>>24;
     if(n==0) return;
     uint tid=gl_LocalInvocationIndex,lane=gl_SubgroupInvocationID,wave=gl_SubgroupID;

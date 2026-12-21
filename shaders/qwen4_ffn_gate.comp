@@ -21,8 +21,9 @@ layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint routed_format=2;
 layout(constant_id=1) const uint shared_format=5;
 layout(push_constant) uniform Params {
-    uint quantized,mid,ids,gate,up,gate_stride,up_stride,shared_gate,shared_up,cols,tables,logits,routing,first_slot,gate_slots,chunk_run;
+    uint quantized,mid,ids,gate,up,gate_stride,up_stride,shared_gate,shared_up,cols,tables,logits,routing,map_base,pool_gate,pool_up;
 } p;
+#include "expert_pool.glsl"
 #include "tile_dot.glsl"
 shared float activation[32];
 #include "qwen4_gate_select.glsl"
@@ -82,8 +83,15 @@ void main() {
 #endif
     uint thread=gl_LocalInvocationIndex, lane=thread%32;
     uint id=expert_id(slot,thread);
-    uint gate=slot==8 ? p.shared_gate : p.gate+id*p.gate_stride;
-    uint up=slot==8 ? p.shared_up : p.up+id*p.up_stride;
+    // Cache mode (map_base holds the indirection map): a hit reads the
+    // resident arena slot, a miss reads the pool by expert id.
+    uint gate,up;
+    if(slot==8) { gate=p.shared_gate; up=p.shared_up; weight_source=0; }
+    else if(p.map_base!=0) {
+        uint sl=w[p.map_base+id];
+        if(sl!=0xffffffff) { gate=p.gate+sl*p.gate_stride; up=p.up+sl*p.up_stride; weight_source=0; }
+        else { gate=p.pool_gate+id*p.gate_stride; up=p.pool_up+id*p.up_stride; weight_source=1; }
+    } else { gate=p.gate+id*p.gate_stride; up=p.up+id*p.up_stride; weight_source=0; }
     for(uint j=thread/32;j<gate_rows;j+=gl_WorkGroupSize.x/32) {
         uint row=chunk*gate_rows+j;
         float hidden=project_row(gate,up,row,lane,slot==8);

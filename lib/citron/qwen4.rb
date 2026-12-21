@@ -602,6 +602,21 @@ module Citron
       return unless @langfix
       arena[@langfix_base*4, @langfix.bytesize] = @langfix
       arena[@reasoning_input*4, @batch*4] = "\0" * (@batch*4)
+      return unless @expert_cache
+      # The device map starts empty (0xFFFFFFFF); sync_experts maintains it.
+      @expert_regions.each_value { |r| arena[r[:map]*4, 1024] = "\xff" * 1024 }
+    end
+
+    def extra_transfer_ranges
+      ranges = super
+      @expert_regions.each_value do |r|
+        ranges << [r[:gate], ExpertCache::SLOTS * r[:gs]]
+        ranges << [r[:up], ExpertCache::SLOTS * r[:us]]
+        ranges << [r[:down], ExpertCache::SLOTS * r[:ds]]
+        ranges << [r[:map], 256]
+        ranges << [r[:ids], 64]
+      end
+      ranges
     end
 
     # These prompt widths underfill the 64 x 64 FP16 mixer-down tiles.
@@ -959,12 +974,18 @@ module Citron
       gf, df, sgf, sdf = [gate,down,sg,sd].map { |w| tile_formats.fetch(w[1].type).first }
       router, shared_router = fetch.call('gate_inp').first, fetch.call('gate_inp_shexp').first
       injection_stride = @strides.fetch(injection)
+      reg = @expert_cache ? expert_cache_region(layer, gate, up, down) : nil
       row_unit(first_op, last_op, tails: true) do |_stride, rows|
         @ffn_scratch ||= [257,8,8,10*@emb/32,9*16*10].map { |words| reserve(8*words) }
         logits,ids,routing,input_q,hidden_q = @ffn_scratch
         route = [input,router,shared_router,logits,input_q,@emb]
         gates = [input_q,hidden_q,ids,gate.first,up.first,expert_stride(gate[1]),expert_stride(up[1]),sg.first,su.first,@emb,@table_offset,logits,routing]
         out = [hidden_q,ids,routing,logits+256,down.first,expert_stride(down[1]),sd.first,512,@table_offset,residual,injection,output,@emb,injection_stride]
+        if reg
+          # Cache mode: indirection map plus pool bases for the routed reads.
+          gates.push(reg[:map], reg[:gate_local], reg[:up_local])
+          out.push(reg[:map], reg[:down_local])
+        end
         verify = @saving_prefix && rows >= 2
         stages = [verify ? [prompt_kernel('qwen4_ffn_verify_input',[0,0]),257+@emb/32,route+[rows],(rows+3)/4] :
                            [prompt_kernel('qwen4_ffn_input'),257+@emb/64,route]]
@@ -1067,6 +1088,30 @@ module Citron
       Weights.row_size(tensor) * tensor.dims[1] / 4
     end
 
+    # Reserve the per-layer residency structures: SLOTS arena slots per
+    # tensor (already reserved by weight()), a 256-word indirection map and
+    # a 64-word id readback. Owner graphs build them; children inherit.
+    def expert_cache_region(layer, gate, up, down)
+      existing = @expert_regions["blk.#{layer}"]
+      return existing if existing || @owner
+      lay = ExpertCache.layout(@model)[:per][layer]
+      return nil unless lay
+      gs, us, ds = [gate, up, down].map { |w| expert_stride(w[1]) }
+      raise 'expert pool layout mismatch' unless [gs, us, ds] == [lay[:gs], lay[:us], lay[:ds]]
+      @expert_pool_start ||= lay[:gate]
+      map = reserve(256)
+      ids = reserve(64)
+      @expert_regions["blk.#{layer}"] = {
+        layer: layer, gate: gate.first, up: up.first, down: down.first,
+        gs: gs, us: us, ds: ds, map: map, ids: ids,
+        gate_pool: lay[:gate], up_pool: lay[:up], down_pool: lay[:down],
+        pool_end: lay[:down] + lay[:ds] * 256,
+        gate_local: lay[:gate] - @expert_pool_start,
+        up_local: lay[:up] - @expert_pool_start,
+        down_local: lay[:down] - @expert_pool_start,
+      }
+    end
+
     def expert_projection(name, x, ids, used, up: nil, per_slot: false)
       offset, t = weight("#{name}.weight")
       cols, rows, count = t.dims
@@ -1085,6 +1130,14 @@ module Citron
         dest = alloc(n*10)
         record(2, n, x, 0, 0, 0, 0, dest, 0)
         dest
+      end
+      if (reg = @expert_regions["blk.#{@layer}"])
+        # Cache mode: the routed read goes to the pool by expert id; the
+        # arena slot path is chosen per token by the residency map instead.
+        fmt |= 4096
+        kind = name.delete_prefix('ffn_').delete_suffix('_exps')
+        offset = reg[:"#{kind}_local"]
+        other = reg[:"#{up.delete_prefix('ffn_').delete_suffix('_exps')}_local"] if up
       end
       kernel, groups = projection_layout(cols, rows, fmt|256, up_fmt)
       y = alloc(rows*used)
